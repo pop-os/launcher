@@ -13,18 +13,18 @@ use crate::cosmic_toplevel::toplevel_handler::ToplevelEntry;
 use crate::desktop_entries::utils::{get_description, is_session_cosmic};
 use crate::send;
 use futures::{
-    StreamExt,
     channel::mpsc,
-    future::{Either, select},
+    future::{select, Either},
+    StreamExt,
 };
 use pop_launcher::{
-    IconSource, PluginResponse, PluginSearchResult, Request, async_stdin, async_stdout,
-    json_input_stream,
+    async_stdin, async_stdout, json_input_stream, IconSource, PluginResponse, PluginSearchResult,
+    Request,
 };
 use std::borrow::Cow;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use self::toplevel_handler::{ToplevelAction, toplevel_handler};
+use self::toplevel_handler::{toplevel_handler, ToplevelAction};
 
 pub async fn main() {
     let mut tx = async_stdout();
@@ -77,12 +77,14 @@ pub async fn main() {
                             window_id,
                             thumbnail,
                         } => {
-                            if let Some(toplevel) = app
-                                .toplevels
-                                .iter_mut()
-                                .find(|t| t.info.foreign_toplevel.id().protocol_id() == window_id)
-                            {
-                                toplevel.thumbnail = Some(thumbnail);
+                            if let Some(pos) = app.toplevels.iter().position(|t| {
+                                t.info.foreign_toplevel.id().protocol_id() == window_id
+                            }) {
+                                app.toplevels[pos].thumbnail = Some(thumbnail);
+
+                                let entry = app.desktop_entry(&app.toplevels[pos]);
+                                let result = app.plugin_search_result(&app.toplevels[pos], &entry);
+                                send(&mut app.tx, PluginResponse::Update(result)).await;
                             } else {
                                 debug!(
                                     "thumbnail update ignored: window_id={window_id}, no matching toplevel"
@@ -206,6 +208,42 @@ impl<W: AsyncWrite + Unpin> App<W> {
         }
     }
 
+    fn desktop_entry(&self, info: &ToplevelEntry) -> DesktopEntry {
+        let appid = fde::unicase::Ascii::new(info.info.app_id.as_str());
+
+        fde::find_app_by_id(&self.desktop_entries, appid)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| fde::DesktopEntry::from_appid(appid.to_string()).to_owned())
+    }
+
+    fn plugin_search_result(
+        &self,
+        info: &ToplevelEntry,
+        entry: &DesktopEntry,
+    ) -> PluginSearchResult {
+        let icon_name = if let Some(icon) = entry.icon() {
+            Cow::Owned(icon.to_owned())
+        } else {
+            Cow::Borrowed("application-x-executable")
+        };
+
+        let id = info.info.foreign_toplevel.id().protocol_id();
+
+        PluginSearchResult {
+            // XXX protocol id may be re-used later
+            id,
+            window: Some((0, id)),
+            thumbnail: info.thumbnail.clone(),
+            description: info.info.title.clone(),
+            name: get_description(entry, &self.locales),
+            icon: Some(IconSource::Name(icon_name)),
+            keywords: entry
+                .keywords(&self.locales)
+                .map(|keywords| keywords.into_iter().map(Cow::into_owned).collect()),
+            exec: None,
+        }
+    }
+
     async fn search(&mut self, query: &str) {
         fn contains_pattern(needle: &str, haystack: &[&str]) -> bool {
             let needle = needle.to_ascii_lowercase();
@@ -216,12 +254,7 @@ impl<W: AsyncWrite + Unpin> App<W> {
         let haystack = query.split_ascii_whitespace().collect::<Vec<&str>>();
 
         for info in &self.toplevels {
-           let appid = fde::unicase::Ascii::new(info.info.app_id.as_str());
-
-            let entry = fde::find_app_by_id(&self.desktop_entries, appid)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| fde::DesktopEntry::from_appid(appid.to_string()).to_owned());
-
+            let entry = self.desktop_entry(info);
             let keywords = entry.keywords(&self.locales);
 
             let retain = query.is_empty()
@@ -235,24 +268,7 @@ impl<W: AsyncWrite + Unpin> App<W> {
                 continue;
             }
 
-            let icon_name = if let Some(icon) = entry.icon() {
-                Cow::Owned(icon.to_owned())
-            } else {
-                Cow::Borrowed("application-x-executable")
-            };
-
-            let response = PluginResponse::Append(PluginSearchResult {
-                // XXX protocol id may be re-used later
-                id: info.info.foreign_toplevel.id().protocol_id(),
-                window: Some((0, info.info.foreign_toplevel.id().protocol_id())),
-                thumbnail: info.thumbnail.clone(),
-                description: info.info.title.clone(),
-                name: get_description(&entry, &self.locales),
-                icon: Some(IconSource::Name(icon_name)),
-                keywords: keywords
-                    .map(|keywords| keywords.into_iter().map(Cow::into_owned).collect()),
-                exec: None,
-            });
+            let response = PluginResponse::Append(self.plugin_search_result(info, &entry));
 
             send(&mut self.tx, response).await;
         }
