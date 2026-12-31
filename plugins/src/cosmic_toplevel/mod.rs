@@ -216,6 +216,7 @@ impl<W: AsyncWrite + Unpin> App<W> {
                 description: info.title.clone(),
                 name: get_description(&entry, &self.locales),
                 icon: Some(IconSource::Name(icon_name)),
+                category_icon: None,
                 keywords: keywords
                     .map(|keywords| keywords.into_iter().map(Cow::into_owned).collect()),
                 exec: None,
